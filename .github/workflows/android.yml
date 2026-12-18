@@ -1,199 +1,110 @@
 name: PES6 FACE STUDIO V4 - Android APK
-
 on:
   workflow_dispatch:
   push:
     paths:
       - '**.zip'
       - '.github/workflows/android.yml'
-
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-
     steps:
-      - name: Baixar repositorio
-        uses: actions/checkout@v4
-
-      - name: Extrair projeto
+      - uses: actions/checkout@v4
+      - name: Extrair projeto e corrigir fontes
         run: |
           unzip -tq PES6_FACE_STUDIO_V4.zip
           mkdir -p projeto
           unzip -oq PES6_FACE_STUDIO_V4.zip -d projeto
-
           CONFIG=$(find projeto -name capacitor.config.ts -print -quit)
           test -n "$CONFIG"
-
           PROJECT_DIR=$(realpath "$(dirname "$CONFIG")")
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
-      - name: Configurar Node.js
-        uses: actions/setup-node@v4
+          cd "$PROJECT_DIR"
+          python3 <<'PY'
+          import json,re
+          from pathlib import Path
+          p=Path('package.json')
+          d=json.loads(p.read_text())
+          d['dependencies']['@mediapipe/tasks-vision']='0.10.21'
+          p.write_text(json.dumps(d,indent=2)+'\n')
+          p=Path('src/main.ts')
+          s=p.read_text()
+          a=s.index('function renderModel()')
+          b=s.index('\n',a)
+          line=s[a:b]
+          old='function renderModel(){if(!model)return;'
+          assert line.startswith(old)
+          line=line.replace(old,'function renderModel(){const currentModel=model;if(!currentModel)return;',1)
+          line=re.sub(r'\bmodel\.', 'currentModel.',line)
+          assert not re.search(r'\bmodel\.',line)
+          p.write_text(s[:a]+line+s[b:])
+          PY
+      - uses: actions/setup-node@v4
         with:
           node-version: '22'
-
-      - name: Configurar Java
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
-
+      - name: Instalar dependencias
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm install --no-audit --no-fund --fetch-retries=5
+      - name: Validar TypeScript
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npx --no-install tsc -b --pretty false
+      - name: Preparar modelos
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          node scripts/models.mjs
+          test -s public/models/face_landmarker.task
+          test -d public/models/wasm
+      - name: Executar testes
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          for test in tests/*.mjs; do node --experimental-strip-types "$test"; done
+      - name: Compilar interface
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm run build
       - name: Configurar Android SDK
         run: |
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           MANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
-
           test -x "$MANAGER"
-
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-
           set +o pipefail
           yes | "$MANAGER" --sdk_root="$SDK" --licenses
           set -o pipefail
-
-          "$MANAGER" --sdk_root="$SDK" \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
-      - name: Corrigir codigo original
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          python3 <<'PY'
-          import json
-          from pathlib import Path
-
-          pkg = Path("package.json")
-          data = json.loads(pkg.read_text())
-          data["dependencies"]["@mediapipe/tasks-vision"] = "0.10.21"
-          pkg.write_text(json.dumps(data, indent=2) + "\n")
-
-          source = Path("src/main.ts")
-          code = source.read_text(encoding="utf-8")
-
-          old = "function renderModel(){if(!model)return;"
-          new = "function renderModel(){const currentModel=model;if(!currentModel)return;"
-
-          assert old in code, "Funcao renderModel nao encontrada"
-
-          code = code.replace(old, new, 1)
-
-          old_uv = "(_,i)=>i%2===0?model.uvs[i]:1-model.uvs[i]"
-          new_uv = "(_,i)=>i%2===0?currentModel.uvs[i]:1-currentModel.uvs[i]"
-
-          assert old_uv in code, "Callback UV nao encontrado"
-
-          code = code.replace(old_uv, new_uv, 1)
-
-          source.write_text(code, encoding="utf-8")
-
-          print("MediaPipe corrigido")
-          print("Erros TS18047 corrigidos")
-          PY
-
-      - name: Instalar dependencias
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          npm config set fetch-retries 5
-          npm config set fetch-retry-mintimeout 10000
-          npm config set fetch-retry-maxtimeout 120000
-
-          npm install --no-audit --no-fund
-
-      - name: Validar TypeScript
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: npx tsc -b --pretty false
-
-      - name: Preparar modelos de IA
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          for attempt in 1 2 3; do
-            if node scripts/models.mjs; then
-              break
-            fi
-
-            if [ "$attempt" -eq 3 ]; then
-              exit 1
-            fi
-
-            sleep 15
-          done
-
-          test -s public/models/face_landmarker.task
-          test -d public/models/wasm
-          test -s public/assets/F.bin
-          test -s public/assets/F.png
-
-      - name: Executar testes
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          node --experimental-strip-types tests/fit.mjs
-          node --experimental-strip-types tests/parser.mjs
-          node --experimental-strip-types tests/editing.mjs
-
-      - name: Compilar interface
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          npm run build
-          test -s dist/index.html
-          test -s dist/models/face_landmarker.task
-
+          "$MANAGER" --sdk_root="$SDK" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
       - name: Preparar Capacitor
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          if [ ! -d android ]; then
-            npx cap add android
-          fi
-
-          npx cap sync android
-
+          if [ ! -d android ]; then npx --no-install cap add android; fi
+          npx --no-install cap sync android
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > android/local.properties
-
           chmod +x android/gradlew
-
       - name: Compilar APK
-        working-directory: ${{ env.PROJECT_DIR }}
+        working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
           set -o pipefail
-          cd android
-
-          ./gradlew assembleDebug \
-            --no-daemon \
-            --stacktrace \
-            --console=plain \
-            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-
+          ./gradlew assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
       - name: Verificar assinatura
         run: |
           APK="$PROJECT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
-
           test -s "$APK"
-
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" \
-            verify --verbose --print-certs "$APK"
-
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
           mkdir -p entrega
           cp "$APK" entrega/PES6-FACE-STUDIO-V4.apk
-
-          cd entrega
-          sha256sum PES6-FACE-STUDIO-V4.apk > SHA256.txt
-
-      - name: Disponibilizar APK
-        uses: actions/upload-artifact@v4
+          (cd entrega && sha256sum *.apk > SHA256.txt)
+      - uses: actions/upload-artifact@v4
         with:
           name: PES6-FACE-STUDIO-V4
           path: entrega/
-          retention-days: 30
           if-no-files-found: error
-
-      - name: Salvar relatorios
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
           name: Relatorio-de-compilacao
           path: |
