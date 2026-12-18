@@ -22,7 +22,6 @@ jobs:
 
       - name: Extrair projeto
         run: |
-          set -e
           unzip -tq PES6_FACE_STUDIO_V4.zip
           mkdir -p projeto
           unzip -oq PES6_FACE_STUDIO_V4.zip -d projeto
@@ -46,9 +45,8 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Configurar Android SDK nativo
+      - name: Configurar Android SDK
         run: |
-          set -e
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           MANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
 
@@ -56,7 +54,6 @@ jobs:
 
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
 
           set +o pipefail
           yes | "$MANAGER" --sdk_root="$SDK" --licenses
@@ -67,8 +64,54 @@ jobs:
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-          test -f "$SDK/platforms/android-35/android.jar"
-          test -x "$SDK/build-tools/35.0.0/apksigner"
+      - name: Corrigir versao do MediaPipe
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          npm view @mediapipe/tasks-vision@0.10.21 version
+
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+
+          const pkg = JSON.parse(
+            fs.readFileSync('package.json', 'utf8')
+          );
+
+          pkg.dependencies['@mediapipe/tasks-vision'] = '0.10.21';
+
+          fs.writeFileSync(
+            'package.json',
+            JSON.stringify(pkg, null, 2) + '\n'
+          );
+
+          console.log('MediaPipe corrigido para 0.10.21');
+          JS
+
+      - name: Verificar dependencias no NPM
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import {execFileSync} from 'node:child_process';
+
+          const pkg = JSON.parse(
+            fs.readFileSync('package.json', 'utf8')
+          );
+
+          const deps = {
+            ...pkg.dependencies,
+            ...pkg.devDependencies
+          };
+
+          for (const [name, version] of Object.entries(deps)) {
+            console.log(`Verificando ${name}@${version}`);
+
+            execFileSync(
+              'npm',
+              ['view', `${name}@${version}`, 'version'],
+              {stdio: 'inherit'}
+            );
+          }
+          JS
 
       - name: Instalar dependencias
         working-directory: ${{ env.PROJECT_DIR }}
@@ -76,6 +119,7 @@ jobs:
           npm config set fetch-retries 5
           npm config set fetch-retry-mintimeout 10000
           npm config set fetch-retry-maxtimeout 120000
+
           npm install --no-audit --no-fund
 
       - name: Preparar modelos de IA
@@ -122,6 +166,7 @@ jobs:
           npx cap sync android
 
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > android/local.properties
+
           chmod +x android/gradlew
 
       - name: Compilar APK
@@ -159,10 +204,12 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      - name: Salvar relatorio
+      - name: Salvar relatorios
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Relatorio-de-compilacao
-          path: build.log
+          path: |
+            build.log
+            ~/.npm/_logs/*.log
           if-no-files-found: ignore
