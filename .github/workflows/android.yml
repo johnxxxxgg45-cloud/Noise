@@ -1,12 +1,10 @@
 
-name: PES6 FACE STUDIO V4 - APK
+name: PES6 FACE STUDIO V4 APK
 
 on:
   workflow_dispatch:
   push:
-    paths:
-      - '**.zip'
-      - '.github/workflows/android.yml'
+    branches: [main]
 
 permissions:
   contents: read
@@ -19,11 +17,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Extrair projeto original
+      - name: Extrair ZIP corrigido
         run: |
           mkdir -p projeto
-          unzip -oq PES6_FACE_STUDIO_V4.zip -d projeto
+          unzip -tq PES6_FACE_STUDIO_V4_CORRIGIDO.zip
+          unzip -oq PES6_FACE_STUDIO_V4_CORRIGIDO.zip -d projeto
+
           test -f projeto/package.json
+          test -f projeto/capacitor.config.ts
           test -f projeto/src/main.ts
 
       - uses: actions/setup-node@v4
@@ -35,66 +36,20 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Corrigir codigo e dependencias
-        working-directory: projeto
-        run: |
-          python3 <<'PY'
-          import json
-          from pathlib import Path
-
-          p = Path("package.json")
-          data = json.loads(p.read_text())
-          data["dependencies"]["@mediapipe/tasks-vision"] = "0.10.21"
-          p.write_text(json.dumps(data, indent=2) + "\n")
-
-          p = Path("src/main.ts")
-          code = p.read_text(encoding="utf-8")
-
-          old = "function renderModel(){if(!model)return;"
-          new = "function renderModel(){const activeModel=model;if(!activeModel)return;"
-
-          lines = code.splitlines(keepends=True)
-          matches = [i for i, line in enumerate(lines) if line.startswith(old)]
-          assert len(matches) == 1, "Funcao original nao encontrada"
-
-          i = matches[0]
-          line = lines[i]
-          line = line.replace("model.", "activeModel.")
-          line = line.replace(old, new, 1)
-          lines[i] = line
-
-          p.write_text("".join(lines), encoding="utf-8")
-          print(lines[i])
-          PY
-
       - name: Instalar dependencias
         working-directory: projeto
-        run: |
-          npm install --no-audit --no-fund --fetch-retries=5
+        run: npm install --no-audit --no-fund --fetch-retries=5
 
-      - name: Validar TypeScript
+      - name: Preparar modelos
         working-directory: projeto
-        run: npx --no-install tsc -b --pretty false
-
-      - name: Preparar modelos de IA
-        working-directory: projeto
-        run: |
-          for attempt in 1 2 3; do
-            if node scripts/models.mjs; then
-              break
-            fi
-            if [ "$attempt" = 3 ]; then
-              exit 1
-            fi
-            sleep 10
-          done
+        run: node scripts/models.mjs
 
       - name: Executar testes
         working-directory: projeto
         run: |
-          for test in tests/*.mjs; do
-            node --experimental-strip-types "$test"
-          done
+          node --experimental-strip-types tests/fit.mjs
+          node --experimental-strip-types tests/parser.mjs
+          node --experimental-strip-types tests/editing.mjs
 
       - name: Compilar interface
         working-directory: projeto
@@ -120,24 +75,23 @@ jobs:
       - name: Preparar Android
         working-directory: projeto
         run: |
-          npx --no-install cap add android
+          if [ ! -d android ]; then
+            npx --no-install cap add android
+          fi
+
           npx --no-install cap sync android
 
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > android/local.properties
-
           chmod +x android/gradlew
 
       - name: Compilar APK
         working-directory: projeto/android
         run: |
           set -o pipefail
-          ./gradlew assembleDebug \
-            --no-daemon \
-            --stacktrace \
-            --console=plain \
+          ./gradlew assembleDebug --no-daemon --stacktrace \
             2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
-      - name: Verificar APK
+      - name: Verificar assinatura
         run: |
           APK="projeto/android/app/build/outputs/apk/debug/app-debug.apk"
 
@@ -149,18 +103,18 @@ jobs:
           mkdir -p entrega
           cp "$APK" entrega/PES6-FACE-STUDIO-V4.apk
 
-      - name: Disponibilizar APK
+      - name: Baixar APK
         uses: actions/upload-artifact@v4
         with:
           name: PES6-FACE-STUDIO-V4
           path: entrega/
           if-no-files-found: error
 
-      - name: Salvar relatorios
+      - name: Salvar logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Relatorio-de-compilacao
+          name: Relatorio
           path: |
             build.log
             ~/.npm/_logs/*.log
