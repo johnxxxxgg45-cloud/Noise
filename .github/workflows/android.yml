@@ -16,71 +16,59 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
-    defaults:
-      run:
-        shell: bash
-
     steps:
       - name: Baixar repositorio
         uses: actions/checkout@v4
 
       - name: Extrair projeto
         run: |
-          set -euo pipefail
-
-          ZIP="PES6_FACE_STUDIO_V4.zip"
-
-          test -f "$ZIP"
-          unzip -tq "$ZIP"
-
+          set -e
+          unzip -tq PES6_FACE_STUDIO_V4.zip
           mkdir -p projeto
-          unzip -oq "$ZIP" -d projeto
+          unzip -oq PES6_FACE_STUDIO_V4.zip -d projeto
 
-          CONFIG=$(find projeto \
-            -name capacitor.config.ts \
-            -not -path '*/node_modules/*' \
-            -print -quit)
-
-          if [ -z "$CONFIG" ]; then
-            echo "Projeto Capacitor nao encontrado"
-            exit 1
-          fi
+          CONFIG=$(find projeto -name capacitor.config.ts -print -quit)
+          test -n "$CONFIG"
 
           PROJECT_DIR=$(realpath "$(dirname "$CONFIG")")
-
           test -f "$PROJECT_DIR/package.json"
-          test -f "$PROJECT_DIR/index.html"
-          test -f "$PROJECT_DIR/scripts/models.mjs"
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Configurar Node.js 22
+      - name: Configurar Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
-      - name: Configurar Java 21
+      - name: Configurar Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
-      - name: Configurar Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Instalar componentes Android
+      - name: Configurar Android SDK nativo
         run: |
-          sdkmanager \
+          set -e
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          MANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+
+          test -x "$MANAGER"
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+
+          set +o pipefail
+          yes | "$MANAGER" --sdk_root="$SDK" --licenses
+          set -o pipefail
+
+          "$MANAGER" --sdk_root="$SDK" \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-      - name: Verificar ambiente
-        run: |
-          node --version
-          npm --version
-          java -version
-          echo "$ANDROID_HOME"
+          test -f "$SDK/platforms/android-35/android.jar"
+          test -x "$SDK/build-tools/35.0.0/apksigner"
 
       - name: Instalar dependencias
         working-directory: ${{ env.PROJECT_DIR }}
@@ -88,14 +76,9 @@ jobs:
           npm config set fetch-retries 5
           npm config set fetch-retry-mintimeout 10000
           npm config set fetch-retry-maxtimeout 120000
+          npm install --no-audit --no-fund
 
-          if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund
-          else
-            npm install --no-audit --no-fund
-          fi
-
-      - name: Baixar modelos de IA
+      - name: Preparar modelos de IA
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           for attempt in 1 2 3; do
@@ -115,29 +98,21 @@ jobs:
           test -s public/assets/F.bin
           test -s public/assets/F.png
 
-      - name: Testar ajuste facial
+      - name: Executar testes
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           node --experimental-strip-types tests/fit.mjs
-
-      - name: Testar modelos 3D
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
           node --experimental-strip-types tests/parser.mjs
-
-      - name: Testar escultura e exportacao
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
           node --experimental-strip-types tests/editing.mjs
 
-      - name: Compilar interface original
+      - name: Compilar interface
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           npm run build
           test -s dist/index.html
           test -s dist/models/face_landmarker.task
 
-      - name: Preparar projeto Android
+      - name: Preparar Capacitor
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           if [ ! -d android ]; then
@@ -146,14 +121,13 @@ jobs:
 
           npx cap sync android
 
-          test -f android/gradlew
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > android/local.properties
           chmod +x android/gradlew
 
       - name: Compilar APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -o pipefail
-
           cd android
 
           ./gradlew assembleDebug \
@@ -162,7 +136,7 @@ jobs:
             --console=plain \
             2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
-      - name: Verificar APK e assinatura
+      - name: Verificar assinatura
         run: |
           APK="$PROJECT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
 
@@ -172,13 +146,12 @@ jobs:
             verify --verbose --print-certs "$APK"
 
           mkdir -p entrega
-
           cp "$APK" entrega/PES6-FACE-STUDIO-V4.apk
 
-          sha256sum entrega/PES6-FACE-STUDIO-V4.apk \
-            > entrega/SHA256.txt
+          cd entrega
+          sha256sum PES6-FACE-STUDIO-V4.apk > SHA256.txt
 
-      - name: Disponibilizar APK final
+      - name: Disponibilizar APK
         uses: actions/upload-artifact@v4
         with:
           name: PES6-FACE-STUDIO-V4
@@ -186,11 +159,10 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      - name: Salvar log de compilacao
+      - name: Salvar relatorio
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Relatorio-de-compilacao
           path: build.log
           if-no-files-found: ignore
-          retention-days: 7
